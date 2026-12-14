@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EduMind — The Scholar's Companion</title>
+  <meta name="description" content="Turn YouTube videos, playlists, PDFs and text into study notes, flashcards, quizzes and mind maps." />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%E2%9D%A7%3C/text%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@400;600;700&family=Playfair+Display:ital,wght@0,400;0,600;0,700;1,400;1,600&family=EB+Garamond:ital,wght@0,400;0,500;1,400;1,500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css?v=7" />
+  <script>
+    // Apply the saved theme before first paint to avoid a flash.
+    (function () {
+      var t = localStorage.getItem('scriptorium.theme');
+      if (!t && window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches) t = 'dark';
+      if (t === 'dark') document.documentElement.setAttribute('data-theme', 'dark');
+    })();
+  </script>
+</head>
+<body>
+
+<!-- ════════════ LANDING ════════════ -->
+<section id="landing">
+  <div class="corner tl"></div><div class="corner tr"></div>
+  <div class="corner bl"></div><div class="corner br"></div>
+  <div class="rule top"></div><div class="rule bottom"></div>
+
+  <div class="landing-inner">
+    <div class="landing-flourish land-a1"><span class="line-sm"></span>✦ &nbsp; ✦ &nbsp; ✦<span class="line-sm"></span></div>
+    <h1 class="landing-title land-a2">EduMind</h1>
+    <p class="landing-sub land-a3">The Scholar's Companion</p>
+    <div class="landing-rule land-a3"><span class="hr"></span><span class="diamond"></span><span class="hr"></span></div>
+    <p class="landing-tagline land-a4">"Turn any lecture into a manuscript of knowledge."</p>
+    <p class="landing-body land-a5">
+      Paste a YouTube video or playlist, a PDF, or your own text and receive structured notes with timestamps,<br>
+      chapters, flashcards, quizzes, a mind map — and a tutor you can question.
+    </p>
+    <button class="cta-btn land-a6" id="enter-btn">Open the Study Room <span class="arrow">→</span></button>
+  </div>
+  <p class="landing-foot">❧ &nbsp; Est. MMXXV &nbsp; ❧</p>
+</section>
+
+<!-- ════════════ APP ════════════ -->
+<section id="app">
+  <header class="app-header">
+    <span class="app-logo" id="logo" title="Back to the cover">Edu<span class="accent">Mind</span></span>
+    <div class="header-actions">
+      <button class="icon-btn" id="library-btn" title="Your library">📚 <span class="label">Library</span></button>
+      <button class="icon-btn" id="theme-btn" title="Toggle candlelight">☾</button>
+      <button class="icon-btn" id="settings-btn" title="Settings">⚙</button>
+    </div>
+  </header>
+
+  <main class="app-body">
+    <!-- Input -->
+    <div class="input-card" id="input-card">
+      <div class="tabs" role="tablist" id="source-tabs">
+        <button class="tab active" data-source="youtube">YouTube</button>
+        <button class="tab" data-source="playlist">Playlist</button>
+        <button class="tab" data-source="text">Text</button>
+        <button class="tab" data-source="file">File</button>
+      </div>
+
+      <div class="source-pane" data-pane="youtube">
+        <label class="input-label" for="url-input">Paste a YouTube link</label>
+        <div class="input-row">
+          <input type="text" id="url-input" class="url-input" placeholder="https://www.youtube.com/watch?v=..." autocomplete="off" spellcheck="false" />
+        </div>
+        <div id="preview" class="preview hidden"></div>
+        <div class="options-row" id="lang-row">
+          <div class="opt">
+            <span class="opt-label">Transcript language</span>
+            <select id="lang-select"><option value="">Auto</option></select>
+          </div>
+        </div>
+      </div>
+
+      <div class="source-pane hidden" data-pane="playlist">
+        <label class="input-label" for="playlist-input">Paste a YouTube playlist link</label>
+        <input type="text" id="playlist-input" class="url-input" style="width:100%" placeholder="https://www.youtube.com/playlist?list=..." autocomplete="off" spellcheck="false" />
+        <p class="hint" id="playlist-hint">Every video gets its own notes, plus one overview for the whole playlist.</p>
+      </div>
+
+      <div class="source-pane hidden" data-pane="text">
+        <label class="input-label" for="text-title">Paste any text — an article, lecture notes, a transcript</label>
+        <input type="text" id="text-title" class="text-input" placeholder="Title (optional)" maxlength="300" />
+        <textarea id="text-input" class="text-area" placeholder="Paste notes, an article, or a transcript copied from YouTube (…more → Show transcript). Timestamps are kept."></textarea>
+        <p class="hint">Tip: if YouTube blocks a video, copy its transcript from YouTube ("Show transcript") and paste it here.</p>
+      </div>
+
+      <div class="source-pane hidden" data-pane="file">
+        <label class="input-label">Upload a file</label>
+        <div class="dropzone" id="dropzone" tabindex="0">
+          <strong>Drop a file here</strong> or click to choose<br>
+          <span class="hint">PDF, TXT, Markdown, or subtitles (SRT / VTT)</span>
+        </div>
+        <input type="file" id="file-input" class="hidden" accept=".pdf,.txt,.md,.markdown,.srt,.vtt" />
+        <p class="hint" id="file-name"></p>
+      </div>
+
+      <div class="options-row">
+        <div class="opt">
+          <span class="opt-label">Length</span>
+          <div class="segmented" id="length-seg">
+            <button data-value="short">Short</button>
+            <button data-value="medium" class="active">Medium</button>
+            <button data-value="detailed">Detailed</button>
+          </div>
+        </div>
+        <div class="opt">
+          <span class="opt-label">Engine</span>
+          <div class="segmented" id="mode-seg">
+            <button data-value="classic" class="active" title="Fast, free, works offline">Classic</button>
+            <button data-value="ai" title="Better notes, real questions, and written chat answers (Gemini or Claude)">AI ✦</button>
+          </div>
+        </div>
+        <div class="opt">
+          <span class="opt-label">Write notes in</span>
+          <select id="translate-select" title="Translate the notes, or rewrite them in a fun style (needs AI)">
+            <option value="">Same as the source</option>
+          </select>
+        </div>
+        <div class="opt" style="margin-left:auto">
+          <button class="gen-btn" id="gen-btn">✦ &nbsp; Generate Notes</button>
+        </div>
+      </div>
+      <p class="hint hidden" id="ai-hint"></p>
+    </div>
+
+    <!-- Loading -->
+    <div id="loading">
+      <div class="quill-wrap">
+        <svg viewBox="0 0 46 68" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <path d="M23 60 Q26 46 38 6 Q26 20 10 11 Q16 34 23 60Z" fill="#8b6914" opacity="0.85"/>
+          <path d="M23 60 Q20 46 8  6 Q20 20 36 11 Q30 34 23 60Z" fill="#c4a050" opacity="0.45"/>
+          <line x1="23" y1="14" x2="23" y2="60" stroke="#5c3d10" stroke-width="0.8" opacity="0.5"/>
+          <path d="M21 60 Q23 66 25 60 Q24 58 23 57 Q22 58 21 60Z" fill="#2c1e0f"/>
+        </svg>
+        <div class="ink-drop"></div>
+      </div>
+      <div class="loading-dots"><div class="loading-dot"></div><div class="loading-dot"></div><div class="loading-dot"></div></div>
+      <ul class="stage-list" id="stage-list"></ul>
+    </div>
+
+    <!-- Output -->
+    <div id="output-section"></div>
+  </main>
+</section>
+
+<!-- Library drawer -->
+<div class="backdrop" id="backdrop"></div>
+<aside class="drawer" id="library" aria-label="Library">
+  <div class="drawer-head">
+    <h3>📚 Your Library</h3>
+    <button class="icon-btn" id="library-close">✕</button>
+  </div>
+  <div class="drawer-tools">
+    <input type="search" id="lib-search" class="text-input" style="margin:0" placeholder="Search titles, notes, tags…" />
+    <div class="row">
+      <select id="lib-folder"></select>
+      <button class="icon-btn" id="lib-new-folder" title="New notebook">＋ Notebook</button>
+    </div>
+  </div>
+  <div class="drawer-list" id="lib-list"></div>
+</aside>
+
+<!-- Settings -->
+<div class="modal" id="settings" role="dialog" aria-label="Settings">
+  <h3>⚙ Settings</h3>
+  <label>
+    <span class="opt-label">Server address</span>
+    <input type="text" id="set-api" class="text-input" placeholder="Leave empty to use this page's server" />
+    <span class="hint">Only needed if the backend runs somewhere else (e.g. https://my-app.onrender.com).</span>
+  </label>
+  <p class="hint" id="set-status"></p>
+  <div class="modal-actions">
+    <button class="icon-btn" id="set-clear">Clear library</button>
+    <div style="display:flex;gap:.5rem">
+      <button class="icon-btn" id="set-cancel">Cancel</button>
+      <button class="icon-btn active" id="set-save">Save</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+<div id="print-view"></div>
+
+<script src="app.js?v=9"></script>
+</body>
+</html>

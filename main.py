@@ -1,315 +1,209 @@
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-from youtube_transcript_api import YouTubeTranscriptApi
-from pydantic import BaseModel
+"""EduMind: turn YouTube videos, playlists, PDFs and text into study notes.
+
+Run locally:   uvicorn main:app --port 8000      (then open http://127.0.0.1:8000)
+"""
+from __future__ import annotations
+
+import json
+import logging
 from contextlib import asynccontextmanager
-import re
-import numpy as np
+from typing import Literal
 
-import nltk
-from nltk.tokenize import sent_tokenize
-from nltk.corpus import stopwords
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 
-from sumy.parsers.plaintext import PlaintextParser
-from sumy.nlp.tokenizers import Tokenizer
-from sumy.summarizers.lex_rank import LexRankSummarizer
+from backend import ai, extract, pipeline, ratelimit, youtube
+from backend import languages as write_in_menu
+from backend.config import CORS_ORIGINS, MAX_UPLOAD_MB, PLAYLIST_MAX_VIDEOS, RATE_CHAT, RATE_LIGHT, RATE_PROCESS, ROOT
+from backend.youtube import UserFacingError
 
-from sklearn.feature_extraction.text import TfidfVectorizer
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("scriptorium")
+STATIC = ROOT / "static"
 
 
-# ─────────────────────────────────────────────
-# Startup: download NLTK data once
-# ─────────────────────────────────────────────
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    import nltk
+
     for pkg in ["punkt", "punkt_tab", "stopwords"]:
-        nltk.download(pkg, quiet=True)
+        try:
+            nltk.download(pkg, quiet=True)
+        except Exception:  # noqa: BLE001
+            log.warning("Couldn't download NLTK data '%s' (offline?)", pkg)
     yield
 
 
-app = FastAPI(lifespan=lifespan)
-
+app = FastAPI(title="EduMind", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=CORS_ORIGINS,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
-# ─────────────────────────────────────────────
-# Request model
-# ─────────────────────────────────────────────
-class RequestData(BaseModel):
-    url: str
+@app.middleware("http")
+async def _no_stale_frontend(request: Request, call_next):
+    # Make browsers re-check the page/scripts so updates show up immediately.
+    response = await call_next(request)
+    if not request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
+@app.exception_handler(UserFacingError)
+async def _user_error(_: Request, exc: UserFacingError):
+    return JSONResponse({"error": str(exc)}, status_code=exc.status)
+
+
+@app.exception_handler(HTTPException)
+async def _http_error(_: Request, exc: HTTPException):
+    return JSONResponse({"error": exc.detail}, status_code=exc.status_code)
 
 
 # ─────────────────────────────────────────────
-# Utility: extract YouTube video ID robustly
+# Models
 # ─────────────────────────────────────────────
-def get_video_id(url: str) -> str:
-    patterns = [
-        r"(?:v=)([a-zA-Z0-9_-]{11})",
-        r"(?:youtu\.be/)([a-zA-Z0-9_-]{11})",
-        r"(?:embed/)([a-zA-Z0-9_-]{11})",
-        r"(?:shorts/)([a-zA-Z0-9_-]{11})",
-    ]
-    for pattern in patterns:
-        match = re.search(pattern, url)
-        if match:
-            return match.group(1)
-    return url.strip()  # fallback: assume raw ID
+class ProcessRequest(BaseModel):
+    source: Literal["youtube", "playlist", "text"] = "youtube"
+    url: str = ""
+    text: str = Field("", max_length=3_000_000)
+    segments: list[dict] | None = None
+    title: str = Field("", max_length=300)
+    length: Literal["short", "medium", "detailed"] = "medium"
+    mode: Literal["classic", "ai"] = "classic"
+    language: str = Field("", max_length=20)
+    translate: str = Field("", max_length=20)
+    captions: str = Field("", max_length=64)  # token from /api/captions (browser-extension failsafe)
+
+
+class CaptionSegment(BaseModel):
+    text: str = Field(..., max_length=2000)
+    start: float = Field(0, ge=0, le=200_000)
+    duration: float = Field(0, ge=0, le=10_000)
+
+
+class CaptionsRequest(BaseModel):
+    """Captions read by the browser extension from the YouTube page the user has open."""
+    video_id: str = Field(..., pattern=r"^[A-Za-z0-9_-]{11}$")
+    title: str = Field("", max_length=300)
+    author: str = Field("", max_length=200)
+    language: str = Field("", max_length=100)
+    language_code: str = Field("", max_length=20)
+    generated: bool = False
+    segments: list[CaptionSegment] = Field(..., min_length=1, max_length=30_000)
+
+
+class ChatRequest(BaseModel):
+    doc_id: str = Field(..., max_length=200)
+    question: str = Field(..., max_length=4000)
+    history: list[dict] = []
+    mode: Literal["classic", "ai"] = "classic"
 
 
 # ─────────────────────────────────────────────
-# Step 1: Clean transcript text
+# API
 # ─────────────────────────────────────────────
-def clean_text(text: str) -> str:
-    # Remove [Music], [Applause], (laughter) etc.
-    text = re.sub(r"\[.*?\]", "", text)
-    text = re.sub(r"\(.*?\)", "", text)
-
-    # Transcripts often have no space after a period when sentences are joined
-    # e.g. "Hello world.This is" → "Hello world. This is"
-    text = re.sub(r"([a-z]{2,})([A-Z])", r"\1. \2", text)
-
-    # Collapse whitespace
-    text = re.sub(r"\s+", " ", text)
-
-    # Capitalize the start of each sentence fragment split by period
-    parts = text.split(". ")
-    text = ". ".join(p.strip().capitalize() for p in parts if p.strip())
-
-    return text.strip()
+@app.get("/api/status")
+def status():
+    return {
+        "ok": True,
+        "ai": ai.status(),
+        "limits": {"playlist_max_videos": PLAYLIST_MAX_VIDEOS, "max_upload_mb": MAX_UPLOAD_MB},
+        "write_in": write_in_menu.menu(),
+    }
 
 
-# ─────────────────────────────────────────────
-# Step 2: Split into clean sentences via NLTK
-# ─────────────────────────────────────────────
-def get_sentences(text: str) -> list[str]:
+@app.get("/api/meta")
+def meta(url: str, request: Request):
+    ratelimit.check(request, "light", RATE_LIGHT)
+    pid = youtube.get_playlist_id(url)
     try:
-        raw_sentences = sent_tokenize(text)
-    except Exception:
-        # Fallback to regex if NLTK fails
-        raw_sentences = re.split(r"(?<=[.!?])\s+", text)
-
-    result = []
-    for s in raw_sentences:
-        s = s.strip()
-        # Skip too-short fragments (likely noise)
-        if len(s.split()) < 8:
-            continue
-        # Ensure sentence starts with a capital letter
-        s = s[0].upper() + s[1:] if s else s
-        result.append(s)
-
-    return result
+        vid = youtube.get_video_id(url)
+    except UserFacingError:
+        if pid:
+            return {"playlist_id": pid}
+        raise
+    return {**youtube.get_meta(vid), "playlist_id": pid}
 
 
-# ─────────────────────────────────────────────
-# Step 3a: Score sentences using TF-IDF
-#   Higher score = sentence contains more
-#   informative, content-rich terms
-# ─────────────────────────────────────────────
-def score_sentences_tfidf(sentences: list[str]) -> list[tuple[int, float, str]]:
-    """
-    Returns list of (original_index, tfidf_score, sentence).
-    Sentences with rare but frequent-within-doc terms score higher.
-    """
-    if len(sentences) < 2:
-        return [(i, 1.0, s) for i, s in enumerate(sentences)]
-
-    try:
-        stop_words = stopwords.words("english")
-    except Exception:
-        stop_words = "english"
-
-    vectorizer = TfidfVectorizer(
-        stop_words=stop_words,
-        max_features=300,
-        sublinear_tf=True,       # dampen very frequent terms
-    )
-    try:
-        tfidf_matrix = vectorizer.fit_transform(sentences)
-        # Sum of TF-IDF weights per sentence = its "information density"
-        scores = np.array(tfidf_matrix.sum(axis=1)).flatten()
-        return [(i, float(scores[i]), sentences[i]) for i in range(len(sentences))]
-    except Exception:
-        return [(i, 1.0, s) for i, s in enumerate(sentences)]
+@app.get("/api/languages")
+def languages(url: str, request: Request):
+    ratelimit.check(request, "light", RATE_LIGHT)
+    return youtube.list_languages(youtube.get_video_id(url))
 
 
-# ─────────────────────────────────────────────
-# Step 3b: Extract top keywords / keyphrases
-# ─────────────────────────────────────────────
-def extract_keywords(sentences: list[str], top_n: int = 8) -> list[str]:
-    """
-    Uses TF-IDF with bigrams to pull out the most important terms.
-    e.g. "machine learning", "neural network", "gradient descent"
-    """
-    text = " ".join(sentences)
-    try:
-        stop_words = stopwords.words("english")
-    except Exception:
-        stop_words = "english"
+@app.post("/api/process")
+def process(req: ProcessRequest, request: Request):
+    """Streams newline-delimited JSON: {"type":"stage"} ... then {"type":"result"} or {"type":"error"}."""
+    ratelimit.check(request, "process", RATE_PROCESS)
+    opts = dict(length=req.length, mode=req.mode)
 
-    vectorizer = TfidfVectorizer(
-        stop_words=stop_words,
-        max_features=top_n,
-        ngram_range=(1, 2),      # single words + two-word phrases
-        min_df=1,
-    )
-    try:
-        vectorizer.fit_transform([text])
-        return list(vectorizer.get_feature_names_out())
-    except Exception:
-        return []
+    if req.source == "youtube":
+        events = pipeline.video_events(req.url, language=req.language, translate=req.translate,
+                                       captions=req.captions, **opts)
+    elif req.source == "playlist":
+        events = pipeline.playlist_events(req.url, language=req.language, translate=req.translate, **opts)
+    else:
+        events = pipeline.text_events(text=req.text or None, segments=req.segments, title=req.title,
+                                      translate=req.translate, **opts)
 
-
-# ─────────────────────────────────────────────
-# Generator: Smart Summary via LexRank
-#   LexRank = graph-based ranking (like PageRank
-#   for sentences). Picks sentences that are
-#   "central" to the whole document's meaning.
-# ─────────────────────────────────────────────
-def generate_summary(text: str, sentence_count: int = 3) -> str:
-    try:
-        parser = PlaintextParser.from_string(text, Tokenizer("english"))
-        summarizer = LexRankSummarizer()
+    def stream():
         try:
-            summarizer.stop_words = stopwords.words("english")
-        except Exception:
-            pass
-        top_sentences = summarizer(parser.document, sentence_count)
-        summary = " ".join(str(s) for s in top_sentences)
-        if summary.strip():
-            return summary
-    except Exception:
-        pass
+            for ev in events:
+                yield json.dumps(ev, ensure_ascii=False) + "\n"
+        except UserFacingError as exc:
+            yield json.dumps({"type": "error", "message": str(exc)}) + "\n"
+        except Exception:  # noqa: BLE001
+            log.exception("Processing failed")
+            yield json.dumps({"type": "error", "message": "Something went wrong while making your notes. Please try again."}) + "\n"
 
-    # Fallback: first 3 clean sentences
-    fallback = get_sentences(text)
-    return " ".join(fallback[:3])
+    return StreamingResponse(stream(), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
 
 
-# ─────────────────────────────────────────────
-# Generator: Notes (top sentences in reading order)
-# ─────────────────────────────────────────────
-def generate_notes(scored: list[tuple], top_n: int = 10) -> str:
-    # Pick top-N by TF-IDF score
-    top = sorted(scored, key=lambda x: x[1], reverse=True)[:top_n]
-    # Restore original reading order
-    top = sorted(top, key=lambda x: x[0])
-
-    lines = []
-    seen_prefixes: set[str] = set()
-    for _, _, sentence in top:
-        key = sentence[:50].lower()
-        if key not in seen_prefixes:
-            seen_prefixes.add(key)
-            lines.append(f"• {sentence}")
-
-    return "\n".join(lines)
+@app.post("/api/captions")
+def captions(req: CaptionsRequest, request: Request):
+    """Failsafe for when the server can't reach YouTube: the extension sends the captions it read
+    from the user's own YouTube tab. Returns a one-time token for /api/process."""
+    ratelimit.check(request, "process", RATE_PROCESS)
+    return {"token": pipeline.save_captions(req.model_dump())}
 
 
-# ─────────────────────────────────────────────
-# Generator: Key Points (ranked by importance)
-# ─────────────────────────────────────────────
-def generate_key_points(scored: list[tuple], keywords: list[str], top_n: int = 6) -> str:
-    # Take top-N sentences ranked by TF-IDF (importance order, not reading order)
-    top = sorted(scored, key=lambda x: x[1], reverse=True)[:top_n]
+@app.post("/api/upload")
+async def upload(request: Request, file: UploadFile = File(...)):
+    ratelimit.check(request, "process", RATE_PROCESS)
+    data = await file.read(MAX_UPLOAD_MB * 1024 * 1024 + 1)
+    if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
+        raise UserFacingError(f"That file is bigger than {MAX_UPLOAD_MB} MB.", 413)
+    return extract.extract(file.filename or "upload", data)
 
-    lines = []
-    seen_prefixes: set[str] = set()
-    for _, _, sentence in top:
-        key = sentence[:50].lower()
-        if key not in seen_prefixes:
-            seen_prefixes.add(key)
-            lines.append(f"🔹 {sentence}")
 
-    # Append extracted key concepts as a summary line
-    if keywords:
-        formatted_kw = ", ".join(kw.title() for kw in keywords[:6])
-        lines.append(f"\n📌 **Key Concepts:** {formatted_kw}")
+@app.post("/api/chat")
+def chat(req: ChatRequest, request: Request):
+    ratelimit.check(request, "chat", RATE_CHAT)
+    return pipeline.chat(req.doc_id, req.question, req.history, req.mode)
 
-    return "\n".join(lines)
+
+@app.get("/api/health")
+def health():
+    return {"ok": True}
 
 
 # ─────────────────────────────────────────────
-# Generator: Context-aware Questions
-#   Uses actual keywords from the video, not
-#   generic templates
+# Frontend
 # ─────────────────────────────────────────────
-def generate_questions(sentences: list[str], keywords: list[str]) -> str:
-    questions: list[str] = []
-
-    # 1. Keyword-specific questions (actual content from the video)
-    for kw in keywords[:4]:
-        kw_display = kw.title()
-        questions.append(f"❓ What role does **{kw_display}** play in the topic discussed?")
-
-    # 2. Sentence-anchored question from an early key sentence
-    if sentences:
-        anchor = sentences[0][:70].rstrip(",;:")
-        questions.append(f'❓ Based on "{anchor}...", what conclusion can be drawn?')
-
-    # 3. Higher-order thinking questions (always useful, but fewer now)
-    questions += [
-        "❓ What is the central argument or message of this video?",
-        "❓ What real-world applications are discussed or implied?",
-        "❓ What assumptions does the speaker make?",
-        "❓ What would challenge or contradict the main points made?",
-    ]
-
-    # Cap at 8 questions to avoid bloat
-    return "\n".join(questions[:8])
+# Mounted last so /api/* routes win. Serves index.html at "/".
+app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")
 
 
-# ─────────────────────────────────────────────
-# Main API endpoint
-# ─────────────────────────────────────────────
-@app.post("/process")
-async def process(data: RequestData):
-    try:
-        video_id = get_video_id(data.url)
+if __name__ == "__main__":
+    import uvicorn
 
-        transcript = YouTubeTranscriptApi().fetch(video_id)
-        raw_text = " ".join([t.text for t in transcript])
+    from backend.config import PORT
 
-        cleaned = clean_text(raw_text)
-        sentences = get_sentences(cleaned)
-
-        if not sentences:
-            return JSONResponse(
-                content={"error": "Could not extract meaningful sentences from transcript."},
-                status_code=422,
-            )
-
-        # Core NLP passes — both use TF-IDF, computed once via scoring
-        scored = score_sentences_tfidf(sentences)
-        keywords = extract_keywords(sentences, top_n=8)
-
-        # Generate all four outputs
-        summary    = generate_summary(cleaned, sentence_count=3)
-        notes      = generate_notes(scored, top_n=10)
-        key_points = generate_key_points(scored, keywords, top_n=6)
-        questions  = generate_questions(sentences, keywords)
-
-        output = f"""# 📘 Notes
-{notes}
-
-# 🧾 Summary
-{summary}
-
-# 🔑 Key Points
-{key_points}
-
-# ❓ Questions to Consider
-{questions}
-"""
-
-        return {"notes": output}
-
-    except Exception as e:
-        return JSONResponse(content={"error": str(e)}, status_code=500)
+    uvicorn.run("main:app", host="127.0.0.1", port=PORT, reload=False)

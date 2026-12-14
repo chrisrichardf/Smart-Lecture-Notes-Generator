@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    body { width: 300px; margin: 0; padding: 16px; font-family: Georgia, 'EB Garamond', serif; background: #f5edd9; color: #3e2f1c; }
+    h1 { font-size: 15px; letter-spacing: .12em; text-transform: uppercase; margin: 0 0 10px; color: #1f1409; }
+    h1 span { color: #b8922a; }
+    p { font-size: 13px; margin: 6px 0 12px; line-height: 1.4; }
+    button { width: 100%; padding: 9px; background: #1f1409; color: #faf5e8; border: none; cursor: pointer; font-size: 12px; letter-spacing: .15em; text-transform: uppercase; }
+    button:hover { background: #7a5c1e; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    label { display: block; font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: #7a5c1e; margin-top: 14px; }
+    input { width: 100%; box-sizing: border-box; padding: 6px; border: 1px solid #c4a882; background: #faf5e8; margin-top: 4px; font-size: 12px; }
+    .small { font-size: 11px; color: #5c4a32; }
+  </style>
+</head>
+<body>
+  <h1>Edu<span>Mind</span></h1>
+  <p id="status">Checking this tab…</p>
+  <button id="go" disabled>✦ Make study notes</button>
+  <label for="app">Your EduMind address</label>
+  <input id="app" placeholder="http://127.0.0.1:8000" />
+  <p class="small">Change this if your server runs online (e.g. https://my-app.onrender.com).</p>
+  <p class="small">If the server can't reach YouTube, the button reads this video's captions from the page and sends them along.</p>
+  <script src="captions.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>
